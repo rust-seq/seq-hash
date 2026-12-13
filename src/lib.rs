@@ -169,9 +169,21 @@ pub trait KmerHasher {
     fn hash_kmers_simd<'s>(&self, seq: impl Seq<'s>, context: usize) -> PaddedIt<impl ChunkIt<S>> {
         let k = self.k();
         let delay = self.delay();
-        seq.par_iter_bp_delayed(context + k - 1, delay)
-            .map(self.in_out_mapper_simd(seq))
-            .advance(k - 1)
+        let PaddedIt {
+            it: mut bases,
+            padding,
+        } = seq.par_iter_bp_delayed(context + k - 1, delay);
+
+        // Eagerly process the first k-1 characters.
+        let mut mapper = self.in_out_mapper_simd(seq);
+        for pair in bases.by_ref().take(k - 1) {
+            mapper(pair);
+        }
+        PaddedIt {
+            // Wrapper with a custom `fold` implementation.
+            it: SimdHashes { bases, mapper },
+            padding,
+        }
     }
 
     /// An iterator over all k-mer hashes in `seq`.
@@ -260,4 +272,49 @@ pub trait KmerHasher {
     fn hash_prefixes<'s>(&self, seq: impl Seq<'s>) -> impl ExactSizeIterator<Item = u32> {
         seq.iter_bp().map(self.mapper(seq))
     }
+}
+
+/// A custom iterator type with dedicated `fold` implementation for better
+/// register-inlining of the rolling hash.
+struct SimdHashes<I, F> {
+    bases: I,
+    mapper: F,
+}
+
+impl<I, F> Iterator for SimdHashes<I, F>
+where
+    I: ExactSizeIterator<Item = (S, S)>,
+    F: FnMut((S, S)) -> S,
+{
+    type Item = S;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<S> {
+        self.bases.next().map(&mut self.mapper)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.bases.size_hint()
+    }
+
+    #[inline(always)]
+    fn fold<B, G>(self, mut acc: B, mut fold: G) -> B
+    where
+        G: FnMut(B, S) -> B,
+    {
+        // Keep the rolling hash (`mapper`) in a register.
+        let Self { bases, mut mapper } = self;
+        for pair in bases {
+            acc = fold(acc, mapper(pair));
+        }
+        acc
+    }
+}
+
+impl<I, F> ExactSizeIterator for SimdHashes<I, F>
+where
+    I: ExactSizeIterator<Item = (S, S)>,
+    F: FnMut((S, S)) -> S,
+{
 }

@@ -3,6 +3,8 @@
 <!-- next-header -->
 
 ## git
+- NtHash3: Add `C: u32` const generic to `CharHasher` for `(h ^ (h<<C)).rotate_left(R)` roll function.
+- perf: Optimize `hash_kmers_simd` with a dedicated `fold` implementation for better register-inlining.
 
 ## 0.2.1
 
