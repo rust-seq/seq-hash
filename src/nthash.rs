@@ -395,6 +395,7 @@ impl<CH: CharHasher> KmerHasher for CH {
         let mut fw = self.fw_init();
         let mut rc = self.rc_init();
 
+        #[inline(always)]
         move |(a, r)| {
             let fw_out = CH::roll(fw) ^ self.f(a);
             fw = fw_out ^ self.f_rot(r);
@@ -414,6 +415,7 @@ impl<CH: CharHasher> KmerHasher for CH {
         let mut fw = S::splat(self.fw_init());
         let mut rc = S::splat(self.rc_init());
 
+        #[inline(always)]
         move |(a, r)| {
             let fw_out = CH::simd_roll(fw) ^ self.simd_f(a);
             fw = fw_out ^ self.simd_f_rot(r);
@@ -434,6 +436,8 @@ impl<CH: CharHasher> KmerHasher for CH {
 
         let mut fw = 0u32;
         let mut rc = 0u32;
+
+        #[inline(always)]
         move |a| {
             fw = CH::roll(fw) ^ self.f(a);
             if Self::CANONICAL {
