@@ -31,8 +31,63 @@ pub trait CharHasher: Clone {
     const CANONICAL: bool;
     /// The number of bits to rotate the hash after each character.
     const R: u32;
+    /// The left XOR-shift before each rotation. Must be zero or in `16..32`.
+    const C: u32 = 0;
+
+    #[doc(hidden)]
+    const ASSERT_VALID_PARAMETERS: () = assert!(
+        Self::R > 0
+            && Self::R < 32
+            && (Self::C == 0 || (Self::C >= 16 && Self::C < 32)),
+        "require 0 < R < 32 and C = 0 or 16 <= C < 32",
+    );
+
     /// The (maximum) number of bits each character may have.
     const BITS_PER_CHAR: usize;
+
+    #[inline(always)]
+    fn roll(mut h: u32) -> u32 {
+        if Self::C > 0 && Self::C < 32 {
+            h ^= h << Self::C;
+        }
+        h.rotate_left(Self::R)
+    }
+
+    #[inline(always)]
+    fn unroll(h: u32) -> u32 {
+        let mut h = h.rotate_right(Self::R);
+        if Self::C > 0 {
+            h ^= h << Self::C;
+        }
+        h
+    }
+
+    #[inline(always)]
+    fn simd_roll(mut h: u32x8) -> u32x8 {
+        if Self::C > 0 && Self::C < 32 {
+            h ^= h << Self::C;
+        }
+        (h << Self::R) | (h >> (32 - Self::R))
+    }
+
+    #[inline(always)]
+    fn simd_unroll(h: u32x8) -> u32x8 {
+        let mut h = (h >> Self::R) | (h << (32 - Self::R));
+        if Self::C != 0 {
+            h ^= h << Self::C;
+        }
+        h
+    }
+
+    fn roll_n(mut h: u32, steps: usize) -> u32 {
+        if Self::C == 0 || Self::C >= 32 {
+            return h.rotate_left((steps as u32).wrapping_mul(Self::R));
+        }
+        for _ in 0..steps {
+            h = Self::roll(h);
+        }
+        h
+    }
 
     fn new(k: usize) -> Self {
         Self::new_with_seed(k, None)
@@ -45,9 +100,9 @@ pub trait CharHasher: Clone {
     fn f(&self, b: u8) -> u32;
     /// Hash the reverse complement of `b`.
     fn c(&self, b: u8) -> u32;
-    /// Hash `b`, left rotated by `(k-1)*R` steps.
+    /// Hash `b` and apply `k-1` forward rolls.
     fn f_rot(&self, b: u8) -> u32;
-    /// Hash the reverse complement of `b`, right rotated by `(k-1)*R` steps.
+    /// Hash the reverse complement of `b` and apply `k-1` forward rolls.
     fn c_rot(&self, b: u8) -> u32;
     /// SIMD-version of [`f()`], looking up 8 characters at a time.
     fn simd_f(&self, b: u32x8) -> u32x8;
@@ -67,8 +122,9 @@ pub trait CharHasher: Clone {
 /// `CANONICAL` by default by summing forward and reverse-complement hash values.
 /// Instead of the classical 1-bit rotation, this rotates by `R=7` bits by default,
 /// to reduce correlation between high bits of consecutive hashes.
+/// A nonzero `C < 32` adds a left XOR-shift by `C` bits before each rotation.
 #[derive(Clone)]
-pub struct NtHasher<const CANONICAL: bool = true, const R: u32 = 7> {
+pub struct NtHasher<const CANONICAL: bool = true, const R: u32 = 7, const C: u32 = 0> {
     k: usize,
     f: [u32; 4],
     c: [u32; 4],
@@ -82,7 +138,7 @@ pub struct NtHasher<const CANONICAL: bool = true, const R: u32 = 7> {
     rc_init: u32,
 }
 
-impl<const CANONICAL: bool, const R: u32> NtHasher<CANONICAL, R> {
+impl<const CANONICAL: bool, const R: u32, const C: u32> NtHasher<CANONICAL, R, C> {
     #[inline(always)]
     pub fn new(k: usize) -> Self {
         CharHasher::new(k)
@@ -93,22 +149,23 @@ impl<const CANONICAL: bool, const R: u32> NtHasher<CANONICAL, R> {
     }
 }
 
-impl<const CANONICAL: bool, const R: u32> CharHasher for NtHasher<CANONICAL, R> {
+impl<const CANONICAL: bool, const R: u32, const C: u32> CharHasher for NtHasher<CANONICAL, R, C> {
     const CANONICAL: bool = CANONICAL;
     const R: u32 = R;
+    const C: u32 = C;
     const BITS_PER_CHAR: usize = 2;
 
     #[inline(always)]
     fn new_with_seed(k: usize, seed: Option<u32>) -> Self {
-        let rot = k as u32 - 1;
+        let () = <Self as CharHasher>::ASSERT_VALID_PARAMETERS;
         let hasher = SeedHasher::new();
         let f = match seed {
             None => HASHES_F,
             Some(seed) => from_fn(|i| hasher.hash_one(HASHES_F[i] ^ seed) as u32),
         };
         let c = from_fn(|i| f[complement_base(i as u8) as usize]);
-        let f_rot = f.map(|h| h.rotate_left(rot * R));
-        let c_rot = c.map(|h| h.rotate_left(rot * R));
+        let f_rot = f.map(|h| Self::roll_n(h, k - 1));
+        let c_rot = c.map(|h| Self::roll_n(h, k - 1));
         let idx = [0, 1, 2, 3, 0, 1, 2, 3];
         let simd_f = idx.map(|i| f[i]).into();
         let simd_c = idx.map(|i| c[i]).into();
@@ -118,13 +175,13 @@ impl<const CANONICAL: bool, const R: u32> CharHasher for NtHasher<CANONICAL, R> 
         // Initial value of hashing `k-1` zeros.
         let mut fw_init = 0u32;
         for _ in 0..k - 1 {
-            fw_init = fw_init.rotate_left(Self::R) ^ f[0];
+            fw_init = Self::roll(fw_init) ^ f[0];
         }
 
         // Initial value of reverse-complement-hashing `k-1` zeros.
         let mut rc_init = 0u32;
         for _ in 0..k - 1 {
-            rc_init = rc_init.rotate_right(Self::R) ^ c_rot[0];
+            rc_init = Self::unroll(rc_init) ^ c_rot[0];
         }
 
         Self {
@@ -195,17 +252,18 @@ impl<const CANONICAL: bool, const R: u32> CharHasher for NtHasher<CANONICAL, R> 
 /// `CANONICAL` by default by summing forward and reverse-complement hash values.
 /// Instead of the classical 1-bit rotation, this rotates by `R=7` bits by default,
 /// to reduce correlation between high bits of consecutive hashes.
+/// A nonzero `C < 32` adds a left XOR-shift by `C` bits before each rotation.
 #[derive(Clone)]
-pub struct MulHasher<const CANONICAL: bool = true, const R: u32 = 7> {
+pub struct MulHasher<const CANONICAL: bool = true, const R: u32 = 7, const C: u32 = 0> {
     k: usize,
     rot: u32,
     mul: u32,
     simd_mul: u32x8,
-    fw_init: u32,
+    rolled: Option<Box<[u32; 256]>>,
     rc_init: u32,
 }
 
-impl<const CANONICAL: bool, const R: u32> MulHasher<CANONICAL, R> {
+impl<const CANONICAL: bool, const R: u32, const C: u32> MulHasher<CANONICAL, R, C> {
     #[inline(always)]
     pub fn new(k: usize) -> Self {
         CharHasher::new(k)
@@ -217,36 +275,38 @@ impl<const CANONICAL: bool, const R: u32> MulHasher<CANONICAL, R> {
 }
 
 // Mixing constant.
-const C: u32 = 0x517cc1b727220a95u64 as u32;
+const MUL: u32 = 0x517cc1b727220a95u64 as u32;
 
-impl<const CANONICAL: bool, const R: u32> CharHasher for MulHasher<CANONICAL, R> {
+impl<const CANONICAL: bool, const R: u32, const C: u32> CharHasher for MulHasher<CANONICAL, R, C> {
     const CANONICAL: bool = CANONICAL;
     const R: u32 = R;
+    const C: u32 = C;
     const BITS_PER_CHAR: usize = 8;
 
     #[inline(always)]
     fn new_with_seed(k: usize, seed: Option<u32>) -> Self {
-        let rot = (k as u32 - 1) % 32;
-        let mul = C ^ match seed {
-            None => 0,
-            // don't change parity,
-            Some(seed) => (SeedHasher::new().hash_one(seed) as u32) << 1,
-        };
+        let () = <Self as CharHasher>::ASSERT_VALID_PARAMETERS;
+        let rot = ((k - 1) as u32).wrapping_mul(R) % 32;
+        let mul = MUL
+            ^ match seed {
+                None => 0,
+                // don't change parity,
+                Some(seed) => (SeedHasher::new().hash_one(seed) as u32) << 1,
+            };
         let simd_mul = u32x8::splat(mul);
 
-        // Initial value of hashing `k-1` zeros.
-        let mut fw_init = 0u32;
-        for _ in 0..k - 1 {
-            fw_init = fw_init.rotate_left(Self::R) ^ 0u32.wrapping_mul(mul);
-        }
+        // Cache the rolled hash of each byte so each window update takes constant time.
+        let rolled = (C > 0 && C < 32).then(|| {
+            Box::new(from_fn(|b| {
+                Self::roll_n((b as u32).wrapping_mul(mul), k - 1)
+            }))
+        });
 
         // Initial value of reverse-complement-hashing `k-1` zeros.
+        let c_rot_zero = Self::roll_n((complement_base(0) as u32).wrapping_mul(mul), k - 1);
         let mut rc_init = 0u32;
         for _ in 0..k - 1 {
-            rc_init = rc_init.rotate_right(Self::R)
-                ^ (complement_base(0) as u32)
-                    .wrapping_mul(mul)
-                    .rotate_left(rot * R);
+            rc_init = Self::unroll(rc_init) ^ c_rot_zero;
         }
 
         Self {
@@ -254,7 +314,7 @@ impl<const CANONICAL: bool, const R: u32> CharHasher for MulHasher<CANONICAL, R>
             rot,
             mul,
             simd_mul,
-            fw_init,
+            rolled,
             rc_init,
         }
     }
@@ -274,13 +334,15 @@ impl<const CANONICAL: bool, const R: u32> CharHasher for MulHasher<CANONICAL, R>
     }
     #[inline(always)]
     fn f_rot(&self, b: u8) -> u32 {
-        (b as u32).wrapping_mul(self.mul).rotate_left(self.rot * R)
+        if C > 0 && C < 32 {
+            self.rolled.as_ref().unwrap()[b as usize]
+        } else {
+            self.f(b).rotate_left(self.rot)
+        }
     }
     #[inline(always)]
     fn c_rot(&self, b: u8) -> u32 {
-        (complement_base(b) as u32)
-            .wrapping_mul(self.mul)
-            .rotate_left(self.rot * R)
+        self.f_rot(complement_base(b))
     }
 
     #[inline(always)]
@@ -293,19 +355,21 @@ impl<const CANONICAL: bool, const R: u32> CharHasher for MulHasher<CANONICAL, R>
     }
     #[inline(always)]
     fn simd_f_rot(&self, b: u32x8) -> u32x8 {
-        let r = b * self.simd_mul;
-        let rot = self.rot * R % 32;
-        (r << rot) | (r >> (32 - rot))
+        if C > 0 && C < 32 {
+            let rolled = self.rolled.as_ref().unwrap();
+            b.to_array().map(|b| rolled[b as usize]).into()
+        } else {
+            let h = self.simd_f(b);
+            (h << self.rot) | (h >> (32 - self.rot))
+        }
     }
     #[inline(always)]
     fn simd_c_rot(&self, b: u32x8) -> u32x8 {
-        let r = packed_seq::complement_base_simd(b) * self.simd_mul;
-        let rot = self.rot * R % 32;
-        (r << rot) | (r >> (32 - rot))
+        self.simd_f_rot(packed_seq::complement_base_simd(b))
     }
     #[inline(always)]
     fn fw_init(&self) -> u32 {
-        self.fw_init
+        0
     }
     #[inline(always)]
     fn rc_init(&self) -> u32 {
@@ -332,10 +396,10 @@ impl<CH: CharHasher> KmerHasher for CH {
         let mut rc = self.rc_init();
 
         move |(a, r)| {
-            let fw_out = fw.rotate_left(CH::R) ^ self.f(a);
+            let fw_out = CH::roll(fw) ^ self.f(a);
             fw = fw_out ^ self.f_rot(r);
             if Self::CANONICAL {
-                let rc_out = rc.rotate_right(CH::R) ^ self.c_rot(a);
+                let rc_out = CH::unroll(rc) ^ self.c_rot(a);
                 rc = rc_out ^ self.c(r);
                 fw_out.wrapping_add(rc_out)
             } else {
@@ -351,10 +415,10 @@ impl<CH: CharHasher> KmerHasher for CH {
         let mut rc = S::splat(self.rc_init());
 
         move |(a, r)| {
-            let fw_out = ((fw << CH::R) | (fw >> (32 - CH::R))) ^ self.simd_f(a);
+            let fw_out = CH::simd_roll(fw) ^ self.simd_f(a);
             fw = fw_out ^ self.simd_f_rot(r);
             if Self::CANONICAL {
-                let rc_out = ((rc >> CH::R) | (rc << (32 - CH::R))) ^ self.simd_c_rot(a);
+                let rc_out = CH::simd_unroll(rc) ^ self.simd_c_rot(a);
                 rc = rc_out ^ self.simd_c(r);
                 // Wrapping SIMD add
                 fw_out + rc_out
@@ -371,9 +435,9 @@ impl<CH: CharHasher> KmerHasher for CH {
         let mut fw = 0u32;
         let mut rc = 0u32;
         move |a| {
-            fw = fw.rotate_left(CH::R) ^ self.f(a);
+            fw = CH::roll(fw) ^ self.f(a);
             if Self::CANONICAL {
-                rc = rc.rotate_right(CH::R) ^ self.c_rot(a);
+                rc = CH::unroll(rc) ^ self.c_rot(a);
                 fw.wrapping_add(rc)
             } else {
                 fw

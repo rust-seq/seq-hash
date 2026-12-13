@@ -98,6 +98,45 @@ fn mulhash_canonical() {
 }
 
 #[test]
+fn xor_shift_roll() {
+    use crate::nthash::CharHasher;
+    type Hasher = NtHasher<false, 7, 1>;
+    let h = 0xb654_3211u32;
+    let rolled = (h ^ (h << 1)).rotate_left(7);
+    assert_eq!(Hasher::roll(h), rolled);
+    assert_eq!(Hasher::unroll(rolled), h);
+
+    fn check<'s, H: KmerHasher>(seq: impl Seq<'s>, hasher: H) {
+        let k = hasher.k();
+        let expected: Vec<_> = (0..=seq.len() - k)
+            .map(|i| hasher.hash_seq(seq.slice(i..i + k)))
+            .collect();
+        assert_eq!(hasher.hash_kmers_scalar(seq).collect::<Vec<_>>(), expected);
+        assert_eq!(hasher.hash_kmers_simd(seq, 1).collect(), expected);
+    }
+
+    let dna = PACKED_SEQ.slice(0..512);
+    let bytes: Vec<_> = (0..=u8::MAX).chain((0..=u8::MAX).rev()).collect();
+    for k in [1, 2, 32, 33, 65] {
+        check(dna, Hasher::new(k));
+        let hasher = NtHasher::<true, 7, 16>::new_with_seed(k, 31415);
+        check(dna, hasher.clone());
+        assert_eq!(
+            hasher.hash_seq(dna.slice(0..k)),
+            hasher.hash_seq(dna.slice(0..k).to_revcomp().as_slice())
+        );
+
+        check(bytes.as_slice(), MulHasher::<false, 31, 16>::new(k));
+        let hasher = MulHasher::<true, 5, 31>::new_with_seed(k, 31415);
+        check(dna, hasher.clone());
+        assert_eq!(
+            hasher.hash_seq(dna.slice(0..k)),
+            hasher.hash_seq(dna.slice(0..k).to_revcomp().as_slice())
+        );
+    }
+}
+
+#[test]
 fn anti_lex_forward() {
     test_hash(AntiLexHasher::<false>::new, true);
 }
